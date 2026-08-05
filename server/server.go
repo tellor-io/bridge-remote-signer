@@ -485,8 +485,14 @@ func (s *Server) SignBridgeCheckpoint(ctx context.Context, req *signerv1.SignBri
 		return nil, status.Errorf(codes.InvalidArgument, "checkpoint mismatch")
 	}
 
-	// (7) Monotonic replay guard: reject ts <= last persisted, then persist.
-	if err := s.checkpointGuard.CheckAndAdvance(req.ValidatorTimestamp); err != nil {
+	// (7) Reserve this validator_timestamp for this exact checkpoint. Nothing is
+	// persisted yet — the record is only committed once a signature actually exists,
+	// so a backend failure cannot burn the timestamp. The guard enforces
+	// non-equivocation (never two DIFFERENT checkpoints for one slot); it does not
+	// enforce a monotonic high-water mark, because TellorDataBridge.updateValidatorSet
+	// already rejects _newValidatorTimestamp < validatorTimestamp on-chain.
+	commitGuard, rollbackGuard, err := s.checkpointGuard.Reserve(req.ValidatorTimestamp, checkpoint)
+	if err != nil {
 		switch {
 		case errors.Is(err, ErrReplayGuardRejected):
 			// Expected: the same valset checkpoint is resent every block until the valset
@@ -496,9 +502,17 @@ func (s *Server) SignBridgeCheckpoint(ctx context.Context, req *signerv1.SignBri
 				"request_id", req.RequestId,
 				"validator_timestamp", req.ValidatorTimestamp,
 			)
+		case errors.Is(err, ErrCheckpointEquivocation):
+			// Something asked this key to attest to two conflicting views of one valset
+			// slot. Always alarming.
+			s.logger.Error("SignBridgeCheckpoint rejected: checkpoint equivocation",
+				"request_id", req.RequestId,
+				"remote_addr", peerAddr(ctx),
+				"validator_timestamp", req.ValidatorTimestamp,
+				"checkpoint", hex.EncodeToString(checkpoint),
+				"error", err.Error(),
+			)
 		default:
-			// The guard could not advance the high-water mark (e.g. a persistence failure).
-			// That is genuinely wrong and should be alarming.
 			s.logger.Error("SignBridgeCheckpoint replay guard failure",
 				"request_id", req.RequestId,
 				"validator_timestamp", req.ValidatorTimestamp,
@@ -513,10 +527,24 @@ func (s *Server) SignBridgeCheckpoint(ctx context.Context, req *signerv1.SignBri
 	sig, sigErr := s.signer.SignRaw(ctx, digest[:])
 	s.logger.AuditSign(ctx, req.RequestId, digest[:], sigErr, time.Since(start))
 	if sigErr != nil {
+		rollbackGuard()
 		return nil, status.Errorf(codes.Internal, "signing failed: %v", sigErr)
 	}
 	if len(sig) != 64 {
+		rollbackGuard()
 		return nil, status.Errorf(codes.Internal, "invalid signature length %d, expected 64", len(sig))
+	}
+
+	// (9) A signature now exists, so the record must be durable before it is returned.
+	// If persistence fails we fail the request rather than release a signature the
+	// guard has no memory of.
+	if err := commitGuard(); err != nil {
+		s.logger.Error("SignBridgeCheckpoint replay guard commit failed after signing",
+			"request_id", req.RequestId,
+			"validator_timestamp", req.ValidatorTimestamp,
+			"error", err.Error(),
+		)
+		return nil, status.Errorf(codes.Internal, "replay guard commit: %v", err)
 	}
 
 	s.logger.Info("SignBridgeCheckpoint completed",
